@@ -12,6 +12,68 @@
 
 ---
 
+## 架构优化记录
+
+### 优化1：GraphConv → GATConv（图注意力网络）— `GCAs.py`
+
+| | 原实现 | 优化后 |
+|---|---|---|
+| **模块** | `CRD`（ImprovGCN 编码器） | `CRD`（ImprovGCN 编码器） |
+| **算子** | `GraphConv`（普通图卷积） | `GATConv`（图注意力网络，4头） |
+| **聚合方式** | 对所有邻居均匀平均 | 通过注意力权重自适应加权聚合 |
+
+**动机**：普通图卷积（GCN）对所有邻居赋予相同权重，无法区分"高质量工人-任务"关系与"低质量工人-任务"关系。图注意力网络（GAT）通过可学习的注意力系数为不同邻居赋予不同权重，在工人-任务二部图中能够更准确地识别重要邻居，提升节点表示质量。
+
+```python
+# 原实现
+self.conv = GraphConv(in_feats, out_feats)
+
+# 优化后：4头注意力，每头维度=out_feats//4，拼接后维度不变
+self.conv = GATConv(in_feats, out_feats // num_heads, num_heads=num_heads,
+                    allow_zero_in_degree=True)
+# forward中: x = self.conv(g, x).flatten(1)  # (N, num_heads, D/h) → (N, D)
+```
+
+### 优化2：DotProductPredictor → MLPPredictor — `model.py`
+
+| | 原实现 | 优化后 |
+|---|---|---|
+| **类名** | `DotProductPredictor` | `MLPPredictor` |
+| **计算方式** | `h_src · h_dst`（标量点积） | `[h_src ∥ h_dst] → Linear → ReLU → Linear → score` |
+| **可学习参数** | 0 | `Linear(2D, D)` + `Linear(D, 1)` |
+
+**动机**：点积只能捕捉嵌入空间中的线性相似性，无法建模工人与任务之间的复杂非线性匹配关系。MLP 将源节点和目标节点特征**拼接**后通过两层全连接网络，可以学习更丰富的边级别交互特征，显著提升链接预测能力。
+
+```python
+# 原实现（无可学习参数）
+graph.apply_edges(fn.u_dot_v('h', 'h', 'score'))
+
+# 优化后（可学习 MLP）
+graph.apply_edges(lambda edges: {'score': W2(
+    F.relu(W1(torch.cat([edges.src['h'], edges.dst['h']], dim=1)))
+).squeeze(1)})
+```
+
+### 优化3：修复注意力机制 — `model.py`
+
+| | 原实现 | 优化后 |
+|---|---|---|
+| **注意力类** | `middle_layer`（包装 `attention_single_head`） | `self_attention_single_head` |
+| **输出** | 注意力权重矩阵 `w`（N×N，从未被使用） | 值加权后的增强节点特征（N×feat_dim） |
+| **与主干融合** | ❌ 权重 `w` 在预测器中被注释掉 | ✅ 残差连接：`h = h + attention(h)` |
+
+**动机**：原代码中 `middle_layer` 计算了 Q·K^T 注意力权重矩阵 `w`，但后续代码中对 `w` 的使用全部被注释掉——注意力计算的结果从未参与模型预测，属于无效计算。`self_attention_single_head` 实现了完整的 Q·K·V 自注意力，对工人/任务子集分别计算并通过残差连接融入主干，使注意力机制真正发挥作用。
+
+```python
+# 原实现（w 从未被使用）
+w = self.attention(h).squeeze(1)   # middle_layer → (N, N) 权重矩阵，废弃
+
+# 优化后（残差自注意力）
+h = h + self.attention(h)           # self_attention_single_head → (N, feat_dim)，真正用上
+```
+
+---
+
 ## 文件结构
 
 ```
@@ -19,7 +81,7 @@ nn_home/
 ├── train.py             # 训练入口，负责数据加载、模型训练与评估
 ├── model.py             # 整体模型定义（组合各子模块）
 ├── layers.py            # 核心神经网络层：MPNN、注意力机制
-├── GCAs.py              # 图卷积自编码器（Graph Convolutional Autoencoder）
+├── GCAs.py              # 图注意力自编码器（Graph Attention Autoencoder）
 ├── deepwalk.py          # DeepWalk 图嵌入模块
 ├── dataloader.py        # 数据集加载与图构建
 ├── extract_features.py  # 原始特征提取（工人、任务、边特征）
@@ -45,12 +107,12 @@ dataloader.py         ──→  构建 DGL 同构图（Homogeneous Graph），�
     │
     ▼
 model.py
-    ├── GCAs.py       ──→  ImprovGCN 图卷积自编码器，增强节点特征表示
+    ├── GCAs.py       ──→  ImprovGCN 图注意力自编码器（GATConv），增强节点特征表示
     ├── layers.py
     │   ├── MPNN      ──→  消息传递神经网络，分别聚合工人/任务邻居信息
-    │   └── middle_layer (注意力层)  ──→  多头注意力，建模节点间关系权重
+    │   └── self_attention_single_head  ──→  真值加权自注意力，残差融合节点特征
     ├── GRU           ──→  建模工人的长期行为偏好
-    └── DotProductPredictor ──→  点积相似度计算，用于链接预测打分
+    └── MLPPredictor  ──→  MLP边预测器（拼接+双层线性层），用于链接预测打分
     │
     ▼
 train.py              ──→  负采样 + Margin 损失训练，保存最优模型，输出指标
@@ -149,24 +211,26 @@ train.py              ──→  负采样 + Margin 损失训练，保存最优�
 
 ---
 
-### 4. `GCAs.py` — 图卷积自编码器
+### 4. `GCAs.py` — 图注意力自编码器
 
-本模块实现了用于**节点特征增强**的图卷积自编码器，称为 `ImprovGCN`。
+本模块实现了用于**节点特征增强**的图注意力自编码器，称为 `ImprovGCN`。
 
 #### 子模块
 
-**`CRD`（编码器）**
-- 一层 `GraphConv` + ReLU 激活 + Dropout
-- 将输入特征从 `in_feat` 维压缩到 `n_hid` 维
+**`CRD`（编码器，已升级为 GATConv）**
+- 4头 `GATConv` + flatten + ReLU 激活 + Dropout
+- 将输入特征从 `in_feat` 维变换到 `n_hid` 维（`128 → 256`）
+- 每个注意力头输出 `n_hid // 4 = 64` 维，拼接后恢复 256 维
+- 相比 `GraphConv`，`GATConv` 通过可学习注意力权重自适应聚合邻居，能区分重要邻居
 
 **`Decoder`**
 - 一层 `GraphConv` + ReLU 激活
-- 将隐层特征从 `n_hid` 维还原到 `n_out` 维
+- 将隐层特征从 `n_hid` 维还原到 `n_out` 维（`256 → 128`）
 
 **`ImprovGCN`（完整自编码器）**
-- 编码：`CRD(in_feat=128, n_hid=256, drop_out=0.)`
+- 编码：`CRD(in_feat=128, n_hid=256, drop_out=0., num_heads=4)`
 - 解码：`Decoder(n_hid=256, n_out=128)`
-- 前向传播：`x → CRD → Decoder → x_new`
+- 前向传播：`x → GATConv(4头) → flatten → ReLU → GraphConv → ReLU → x_new`
 
 在整体模型中，`ImprovGCN` 充当**特征预处理模块**，在 MPNN 之前对节点特征进行图感知的非线性变换，提升特征的表达能力。
 
@@ -199,23 +263,23 @@ train.py              ──→  负采样 + Margin 损失训练，保存最优�
 
 消息传递使用 `g.pull()` 分别应用于工人节点子集和任务节点子集。
 
-#### 5.2 `middle_layer` — 多头注意力层
+#### 5.2 `self_attention_single_head` — 分离式自注意力（当前主模型使用）
 
-基于 `attention_single_head` 构建的多头注意力模块，用于建模**全局节点间的关系权重矩阵**。
+对工人子集和任务子集分别计算完整的 Q·K·V 自注意力，然后 concat 结果，返回与输入同形状的**增强节点特征**。
 
-- 每个注意力头：`Q = W_q(features)`, `K = W_k(features)` → `scores = QK^T / sqrt(d_k)` → `Softmax`
-- 多头输出拼接后经线性层投影回 `(num_wkr + num_tsk, num_wkr + num_tsk)` 的注意力矩阵
-- 注意力矩阵 `w` 供 `DotProductPredictor` 使用（当前版本已注释相关加权代码）
+在主模型 `Model.forward` 中以**残差连接**方式融合：`h = h + self.attention(h)`
 
-#### 5.3 `self_attention_single_head` — 分离式自注意力
+#### 5.3 `middle_layer` — 多头注意力层（已废弃，不再使用）
 
-对工人子集和任务子集分别计算自注意力，然后 concat 结果。（在当前主流程中未直接使用。）
+> ⚠️ 此模块已被 `self_attention_single_head` + 残差连接替代，保留仅供参考。
+
+原来基于 `attention_single_head` 构建，只计算 Q·K^T 注意力权重矩阵（N×N），不乘 Value，输出的权重矩阵 `w` 在后续预测器中被注释掉从未使用，导致注意力计算无效。
 
 ---
 
 ### 6. `model.py` — 整体模型
 
-**`DotProductPredictor`**：对图的每条边，取源节点和目标节点隐藏状态的**点积**作为边的预测得分。
+**`MLPPredictor`**：对图的每条边，将源节点和目标节点的隐藏状态**拼接**后经两层 MLP 得到边得分。相比点积，MLP 可捕捉更丰富的非线性交互。
 
 **`Model`**（`nn.Module`）：
 
@@ -224,16 +288,18 @@ train.py              ──→  负采样 + Margin 损失训练，保存最优�
 ```
 输入: 图 g, 负采样图 neg_g, 节点特征矩阵 x
 
-x → ImprovGCN(gcae)          # 图卷积特征增强: x shape → (N, feat_dim)
-  → MPNN(sage)                # 消息传递: h shape → (N, feat_dim)
-  → BatchNorm1d               # 批归一化
-  → middle_layer(attention)   # 注意力权重矩阵 w: (N, N)
-  → GRU(bidirectional)        # 双向GRU建模时序/偏好: output shape → (N, feat_dim*2)
-  → DotProductPredictor       # 在正图和负图上分别计算边得分
+x → ImprovGCN(gcae)              # 图注意力特征增强(GATConv): x shape → (N, feat_dim)
+  → MPNN(sage)                    # 消息传递: h shape → (N, feat_dim)
+  → BatchNorm1d                   # 批归一化
+  → self_attention_single_head    # 残差自注意力: h = h + attention(h), shape → (N, feat_dim)
+  → GRU(bidirectional)            # 双向GRU建模时序/偏好: output shape → (N, feat_dim*2)
+  → MLPPredictor                  # MLP边预测器，在正图和负图上分别计算边得分
   → 返回 (pos_score, neg_score, output)
 ```
 
 **GRU 配置**：`input_size=feat_dim`, `hidden_size=feat_dim`, 双向，`num_layers=gru_layer`（默认1层）。输出维度为 `feat_dim * 2`（双向拼接）。
+
+**MLPPredictor 配置**：输入维度 `feat_dim * 2`（双向GRU输出），结构为 `Linear(2D, D) → ReLU → Linear(D, 1)`，其中 `D = feat_dim * 2 = 256`。
 
 ---
 
