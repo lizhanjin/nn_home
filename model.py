@@ -85,14 +85,20 @@ class Model(nn.Module):
 
         self.attention = self_attention_single_head(feat_dim, num_wkr, num_tsk)
 
-        self.pred = MLPPredictor(self.feat_dim * 2)
+        self.pred = MLPPredictor(self.feat_dim)
 
         self.bn = torch.nn.BatchNorm1d(num_features=self.feat_dim, eps=1e-5, momentum=0.1, affine=True)
-        # self.pred = SumProductPredictor()
-        # self.pred = CosineSimilarity()
 
-        self.gru = nn.GRU(self.feat_dim, self.feat_dim, self.gru_layer, bidirectional=True)  # 双向GRU: 输出维度=feat_dim*2，即MLPPredictor的输入维度
-        self.layer = nn.Linear(in_features=self.feat_dim*3, out_features=self.feat_dim)
+        # 用TransformerEncoder替换双向GRU：
+        # GRU对节点集合强加了虚假的顺序依赖（节点按ID排序，无时序意义），
+        # TransformerEncoder是置换等变的，能对无序节点集合正确建模全局成对交互。
+        # 配置：d_model=feat_dim, nhead=4 (feat_dim=128 可被4整除),
+        #       num_layers=gru_layer（复用现有超参数）
+        _enc_layer = nn.TransformerEncoderLayer(
+            d_model=self.feat_dim, nhead=4,
+            dim_feedforward=self.feat_dim * 4,
+            dropout=0.1, batch_first=True)
+        self.transformer = nn.TransformerEncoder(_enc_layer, num_layers=self.gru_layer)
         self.dropout = nn.Dropout(p=0.5)
 
     def forward(self, g, neg_g, x, all_edges):
@@ -103,6 +109,8 @@ class Model(nn.Module):
         # self_attention_single_head输出与h同形状(N, feat_dim)，使用残差连接融合注意力增强特征
         h = h + self.attention(h)
 
-        output, hn = self.gru(h)
+        # TransformerEncoder: (N, feat_dim) → (1, N, feat_dim) → encoder → (N, feat_dim)
+        # 置换等变：不依赖节点的排列顺序，正确建模无序节点集合的全局交互
+        output = self.transformer(h.unsqueeze(0)).squeeze(0)
 
         return self.pred(g, output, all_edges), self.pred(neg_g, output, all_edges), output

@@ -72,9 +72,54 @@ w = self.attention(h).squeeze(1)   # middle_layer → (N, N) 权重矩阵，废�
 h = h + self.attention(h)           # self_attention_single_head → (N, feat_dim)，真正用上
 ```
 
+### 优化4：GRU → TransformerEncoder（全局节点交互）— `model.py`
+
+#### 问题分析：GRU 在本项目中**不适用**
+
+| 维度 | GRU（原实现） | 分析 |
+|---|---|---|
+| **输入** | 节点嵌入矩阵 `h`，形状 `(N, feat_dim)`，N = 工人数 + 任务数 | N 个节点按 ID 排序拼成"序列" |
+| **序列假设** | 节点 i+1 的输出依赖节点 i 的隐状态 | 工人/任务节点间**无时序关系**，排序完全任意 |
+| **方向性** | 双向（forward 正序 + backward 倒序） | 双向只是部分减弱了顺序偏差，但根本问题依然存在 |
+| **特征混合** | 每个节点"看到"了序列中前/后节点的信息 | 影响来自**任意相邻节点**，不是真正的图邻居 |
+
+**根本问题**：节点集合是一个**无序集合（unordered set）**，不是序列。将其当作序列输入 GRU，会引入以下错误归纳偏置：
+- 工人 j 的表示受工人 j-1 影响，纯粹因为它们碰巧在排列顺序上相邻
+- 这种依赖关系与众包图的实际结构毫无关联
+- 批量大小实际为 1（整个节点集作为一条序列），计算低效
+
+#### 解决方案：`nn.TransformerEncoder`
+
+| | GRU（原实现） | TransformerEncoder（优化后） |
+|---|---|---|
+| **输入类型** | 序列（有序） | 集合（无序）✓ |
+| **置换等变性** | ❌ 输出依赖排列顺序 | ✅ 任意置换节点，输出等变 |
+| **交互建模** | 节点 i 只与邻近节点交互 | 所有节点对之间**直接**多头注意力 |
+| **输出维度** | `feat_dim * 2`（双向拼接） | `feat_dim`（保持不变）|
+| **参数量** | 约 3 × feat_dim² | 约 8 × feat_dim²（4头，ffn=4×feat_dim） |
+
+```python
+# 原实现（不适用于无序节点集合）
+self.gru = nn.GRU(feat_dim, feat_dim, gru_layer, bidirectional=True)
+# forward: output, hn = self.gru(h)   # h: (N, D) 被误当作序列
+
+# 优化后（置换等变，正确处理无序集合）
+_enc_layer = nn.TransformerEncoderLayer(
+    d_model=feat_dim, nhead=4,           # 128 / 4 = 32 维/头
+    dim_feedforward=feat_dim * 4,        # 512 维前馈网络
+    dropout=0.1, batch_first=True)
+self.transformer = nn.TransformerEncoder(_enc_layer, num_layers=gru_layer)
+# forward: output = self.transformer(h.unsqueeze(0)).squeeze(0)
+#          # (N, D) → (1, N, D) → encoder → (N, D)
+```
+
+**附带影响**：Transformer 输出维度为 `feat_dim`（而非 GRU 的 `feat_dim*2`），因此 `MLPPredictor` 的输入维度从 `feat_dim*2` 同步调整为 `feat_dim`，MLPPredictor 内部 `W1: (2D, D)` 结构不变（D = feat_dim）。
+
+> **`--gru_layer` 超参数得以复用**：作为 Transformer 编码器的层数（`num_layers`），默认值 1 不需要修改。
+
 ---
 
-## 文件结构
+
 
 ```
 nn_home/
@@ -111,7 +156,7 @@ model.py
     ├── layers.py
     │   ├── MPNN      ──→  消息传递神经网络，分别聚合工人/任务邻居信息
     │   └── self_attention_single_head  ──→  真值加权自注意力，残差融合节点特征
-    ├── GRU           ──→  建模工人的长期行为偏好
+    ├── TransformerEncoder  ──→  全局节点交互（置换等变，替换双向GRU）
     └── MLPPredictor  ──→  MLP边预测器（拼接+双层线性层），用于链接预测打分
     │
     ▼
@@ -292,14 +337,14 @@ x → ImprovGCN(gcae)              # 图注意力特征增强(GATConv): x shape 
   → MPNN(sage)                    # 消息传递: h shape → (N, feat_dim)
   → BatchNorm1d                   # 批归一化
   → self_attention_single_head    # 残差自注意力: h = h + attention(h), shape → (N, feat_dim)
-  → GRU(bidirectional)            # 双向GRU建模时序/偏好: output shape → (N, feat_dim*2)
+  → TransformerEncoder            # 全局节点交互(置换等变): output shape → (N, feat_dim)
   → MLPPredictor                  # MLP边预测器，在正图和负图上分别计算边得分
   → 返回 (pos_score, neg_score, output)
 ```
 
-**GRU 配置**：`input_size=feat_dim`, `hidden_size=feat_dim`, 双向，`num_layers=gru_layer`（默认1层）。输出维度为 `feat_dim * 2`（双向拼接）。
+**TransformerEncoder 配置**：`d_model=feat_dim=128`, `nhead=4`（每头32维），`dim_feedforward=512`（4×feat_dim），`num_layers=gru_layer`（默认1层），置换等变，不引入节点排列顺序偏差。
 
-**MLPPredictor 配置**：输入维度 `feat_dim * 2`（双向GRU输出），结构为 `Linear(2D, D) → ReLU → Linear(D, 1)`，其中 `D = feat_dim * 2 = 256`。
+**MLPPredictor 配置**：输入维度 `feat_dim=128`（Transformer输出），结构为 `Linear(2D, D) → ReLU → Linear(D, 1)`，其中 `D = feat_dim = 128`。
 
 ---
 
@@ -437,6 +482,6 @@ mkdir -p models/evaluate models/test log
 
 1. **异构消息传递**：工人节点和任务节点使用不同的参数集进行消息传递，避免同质化影响
 2. **特征融合**：通过 DeepWalk 获取图结构信息, 与原始统计特征融合，同时利用 ImprovGCN 进行非线性特征增强
-3. **时序偏好建模**：双向 GRU 捕捉工人历史行为的长期模式
+3. **全局节点交互建模**：TransformerEncoder（置换等变）对所有节点建模全局成对交互，不引入节点排列顺序偏差
 4. **负采样策略**：保证负样本的"异构性"——工人节点的负边只连接任务节点，反之亦然，避免无效负样本
 5. **早停机制**：连续 5 轮 loss 变化量 < 0.01 时提前终止，防止过拟合
