@@ -6,7 +6,7 @@ import torch
 import torch.nn as nn
 import torch.optim as optim
 import dgl
-from dgl.nn.pytorch import GraphConv
+from dgl.nn.pytorch import GraphConv, GATConv
 import torch.nn.functional as F
 
 
@@ -66,16 +66,23 @@ class GCA(nn.Module):
 #     print(f'Epoch: {epoch:03d}, Loss: {loss.item():.4f}')
 
 class CRD(torch.nn.Module):
-    def __init__(self, in_feats, out_feats, p):    # self.crd = CRD(in_feat, n_hid, drop_out)
+    def __init__(self, in_feats, out_feats, p, num_heads=4):    # self.crd = CRD(in_feat, n_hid, drop_out)
         super(CRD, self).__init__()
-        self.conv = GraphConv(in_feats, out_feats)
+        assert out_feats % num_heads == 0, \
+            f"out_feats ({out_feats}) must be divisible by num_heads ({num_heads})"
+        self.num_heads = num_heads
+        # 使用GATConv替换GraphConv：多头图注意力，每头维度=out_feats//num_heads
+        self.conv = GATConv(in_feats, out_feats // num_heads, num_heads=num_heads,
+                            allow_zero_in_degree=True)
         self.p = p
 
     def reset_parameters(self):
-        nn.init.xavier_uniform_(self.conv.weight, gain=1.0)  # 初始化权重
+        self.conv.reset_parameters()
 
     def forward(self, g, x):
-        x = F.relu(self.conv(g, x))
+        # GATConv输出形状: (N, num_heads, out_feats_per_head) → flatten → (N, out_feats)
+        x = self.conv(g, x).flatten(1)
+        x = F.relu(x)
         x = F.dropout(x, p=self.p, training=self.training)
         return x
 

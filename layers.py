@@ -258,6 +258,8 @@ class self_attention_single_head(nn.Module):
         return torch.matmul(weights_att, value)
 
 
+# middle_layer 已被 self_attention_single_head（加残差连接）取代，不再在主模型中使用。
+# 保留此类以供参考。
 class middle_layer(nn.Module):
     def __init__(self, feat_dim, num_wkr, num_tsk, num_heads=1):
         super(middle_layer, self).__init__()

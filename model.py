@@ -5,7 +5,7 @@ import dgl.function as fn
 import torch.nn as nn
 import dgl.nn as dglnn
 import torch.nn.functional as F
-from layers import MPNN, self_attention_single_head, middle_layer
+from layers import MPNN, self_attention_single_head
 from scipy import spatial
 import torch.nn.functional as F
 from GCAs import ImprovGCN
@@ -30,39 +30,34 @@ n_hid = 256
 #         return h
 
 
-class DotProductPredictor(nn.Module):
-    def message_func(edges):
-        return {'score': edges.src['h'] + edges.dst['h']}
+class MLPPredictor(nn.Module):
+    """
+    MLP边预测器：将源节点和目标节点特征拼接后经双层MLP得到边得分。
+    相比简单点积，MLP可以捕捉更丰富的非线性交互关系。
+    结构：[h_src || h_dst] → Linear(2D, D) → ReLU → Linear(D, 1) → score
+    """
+    def __init__(self, in_features):
+        super().__init__()
+        self.W1 = nn.Linear(in_features * 2, in_features)
+        self.W2 = nn.Linear(in_features, 1)
 
-    def forward(self, graph, h, w, all_edges):
-    #def forward(self, graph, h, all_edges):
-        # h是从5.1节的GNN模型中计算出的节点表示
+    def forward(self, graph, h, all_edges):
         with graph.local_scope():
             graph.ndata['h'] = h
-            graph.apply_edges(fn.u_dot_v('h', 'h', 'score'))
-            # score = graph.edata['score']
-            # for i in range(len(score)):
-            #     u_id = all_edges[0][i]
-            #     v_id = all_edges[1][i]
-            #     score[i] = score[i] * (w[u_id][v_id] + w[v_id][u_id])
-            # graph.edata['score'] = score
+            graph.apply_edges(
+                lambda edges: {'score': self.W2(
+                    F.relu(self.W1(torch.cat([edges.src['h'], edges.dst['h']], dim=1)))
+                ).squeeze(1)}
+            )
             return graph.edata['score']
 
 
-# class SumProductPredictor(nn.Module):
-#     def forward(self, graph, h):
-#         # h是从5.1节的GNN模型中计算出的节点表示
+# DotProductPredictor（原始实现，已替换为MLPPredictor）
+# class DotProductPredictor(nn.Module):
+#     def forward(self, graph, h, all_edges):
 #         with graph.local_scope():
 #             graph.ndata['h'] = h
-#             graph.apply_edges(fn.u_add_v('h', 'h', 'score'))
-#             return torch.sum(graph.edata['score'], dim=1)
-#
-#
-# class CosineSimilarity(nn.Module):
-#     def forward(self, graph, h):
-#         with graph.local_scope():
-#             graph.ndata['h'] = h
-#             graph.apply_edges(lambda edges: {'score': F.cosine_similarity(edges.src['h'], edges.dst['h'], dim=1)})
+#             graph.apply_edges(fn.u_dot_v('h', 'h', 'score'))
 #             return graph.edata['score']
 
 
@@ -88,32 +83,34 @@ class Model(nn.Module):
         # 图卷积自编码器 GCAs
         self.gcae = ImprovGCN(self.in_feat, n_hid, out_feat,0.) #ImprovGCN: def __init__(self, in_feat, n_hid, n_out, drop_out):  128 256 1
 
-        self.attention = middle_layer(feat_dim, num_wkr, num_tsk)
+        self.attention = self_attention_single_head(feat_dim, num_wkr, num_tsk)
 
-        self.pred = DotProductPredictor()
+        self.pred = MLPPredictor(self.feat_dim)
 
         self.bn = torch.nn.BatchNorm1d(num_features=self.feat_dim, eps=1e-5, momentum=0.1, affine=True)
-        # self.pred = SumProductPredictor()
-        # self.pred = CosineSimilarity()
 
-        self.gru = nn.GRU(self.feat_dim, self.feat_dim, self.gru_layer,bidirectional=True)  # input_size,hidden_size,num_layers #模拟工人长期偏好
-        self.layer = nn.Linear(in_features=self.feat_dim*3, out_features=self.feat_dim)
+        # 用TransformerEncoder替换双向GRU：
+        # GRU对节点集合强加了虚假的顺序依赖（节点按ID排序，无时序意义），
+        # TransformerEncoder是置换等变的，能对无序节点集合正确建模全局成对交互。
+        # 配置：d_model=feat_dim, nhead=4 (feat_dim=128 可被4整除),
+        #       num_layers=gru_layer（复用现有超参数）
+        _enc_layer = nn.TransformerEncoderLayer(
+            d_model=self.feat_dim, nhead=4,
+            dim_feedforward=self.feat_dim * 4,
+            dropout=0.1, batch_first=True)
+        self.transformer = nn.TransformerEncoder(_enc_layer, num_layers=self.gru_layer)
         self.dropout = nn.Dropout(p=0.5)
 
     def forward(self, g, neg_g, x, all_edges):
-        x = self.gcae(g, x)   # 特征矩阵更新
+        x = self.gcae(g, x)   # 特征矩阵更新（GATConv自编码器）
         h = self.sage(g, x)                                # graph and node features matrix
         h = self.bn(h)
 
-        # h = self.dropout(h)
-        # h = self.sage(g, h)
-        # h = self.bn(h)
-        # h = self.dropout(h)
+        # self_attention_single_head输出与h同形状(N, feat_dim)，使用残差连接融合注意力增强特征
+        h = h + self.attention(h)
 
-        w = self.attention(h).squeeze(1)
+        # TransformerEncoder: (N, feat_dim) → (1, N, feat_dim) → encoder → (N, feat_dim)
+        # 置换等变：不依赖节点的排列顺序，正确建模无序节点集合的全局交互
+        output = self.transformer(h.unsqueeze(0)).squeeze(0)
 
-        output, hn = self.gru(h)
-        #h = torch.cat((h, output), dim = -1)              #注释掉
-
-        return self.pred(g, output, w, all_edges), self.pred(neg_g, output, w, all_edges), output
-        #return self.pred(g, output, all_edges), self.pred(neg_g, output, all_edges), output                              #去掉w 多头注意力
+        return self.pred(g, output, all_edges), self.pred(neg_g, output, all_edges), output
